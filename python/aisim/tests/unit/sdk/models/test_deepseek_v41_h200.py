@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Contracts for the experimental V4.1 H200 cost model."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -42,6 +43,20 @@ def test_draft_cost_is_generation_only(depth):
     assert len(draft.context_ops) == len(baseline.context_ops)
     assert len(draft.generation_ops) > len(baseline.generation_ops)
     assert draft.get_resident_weights_bytes() > baseline.get_resident_weights_bytes()
+
+
+@pytest.mark.parametrize("depth", [3, 5])
+@pytest.mark.parametrize("dp", [1, 2])
+def test_draft_experts_count_attention_dp_once(depth, dp):
+    model = build(depth=depth, dp=dp)
+    ops = [json.loads(op._spec_json()) for op in model.generation_ops]
+    experts = [op["TokenScale"] for op in ops if "TokenScale" in op and "Moe" in op["TokenScale"]["op"]]
+    assert len(experts) == 3
+    for scale in experts:
+        # One target round has depth + 1 positions per lane. Only the
+        # native MoE query gathers draft positions across DP ranks.
+        assert (depth + 1) * scale["numerator"] == depth * scale["denominator"]
+        assert scale["op"]["Moe"]["attention_dp_size"] == dp
 
 
 def test_reject_unsupported_depth():

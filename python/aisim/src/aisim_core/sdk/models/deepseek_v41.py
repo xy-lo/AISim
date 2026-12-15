@@ -385,6 +385,8 @@ class DeepSeekV41Model(BaseModel):
             draft(ops.GEMM(tag + "router", 1, 128, h, bf))
             if dp > 1:
                 draft(ops.NCCL(tag + "gather", 1, "all_gather", h * dp, dp, common.CommQuantMode.half))
+            # TokenScale prices rank-local positions. MoeOp::query applies
+            # attention_dp_size to the local count before the table lookup.
             project_draft = ep > 1 and mtp > 1
             draft(
                 ops.MoE(
@@ -400,8 +402,7 @@ class DeepSeekV41Model(BaseModel):
                     distribution,
                     dp,
                     moe_kernel_source=model_config.moe_kernel_source,
-                ),
-                n * dp,
+                )
             )
             draft(ops.NCCL(tag + "combine", 1, "all_reduce", h * dp, world, common.CommQuantMode.half))
             if "mxfp4" in model_config.moe_quant_mode.name:
