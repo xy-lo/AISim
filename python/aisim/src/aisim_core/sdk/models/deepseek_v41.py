@@ -10,13 +10,17 @@ THIRD_PARTY_NOTICES.md. Vision and DSpark are deliberately separate capabilities
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 
 import aisim_core._native as core
 import aisim_core.sdk.operations as ops
 from aisim_core.sdk import common
 from aisim_core.sdk.deepseek_v41 import (
+    MODEL_PATH,
     DeepSeekV41Config,
+    DeepSeekV41KVCacheLayout,
     resolve_execution_profile,
     resolve_kv_cache_layout,
 )
@@ -44,6 +48,18 @@ class DeepSeekV41Model(BaseModel):
         return self._hidden_size
 
     def __init__(self, info: dict, model_config, backend_name: str):
+        experimental = (
+            os.getenv("AISIM_DSV41_H200_EXPERIMENTAL") == "1"
+            and info["model_path"] == MODEL_PATH
+            and getattr(info.get("database"), "system", None) == "h200_sxm"
+            and backend_name in ("vllm", "sglang")
+            and (getattr(model_config, "forward_model", None) or "op_level") == "op_level"
+        )
+        # Both capacity and timing pass the selected database through get_model.
+        # Keep this approximation local to the graph, including on config reuse.
+        if experimental and backend_name == "vllm" and not info.get("moe_quant_mode_is_explicit", True):
+            model_config = copy.copy(model_config)
+            model_config.moe_quant_mode = common.MoEQuantMode.w4a16_mxfp4
         super().__init__(
             info["model_path"],
             info["model_family"],
@@ -62,7 +78,7 @@ class DeepSeekV41Model(BaseModel):
         d = self.extra_params
         if not isinstance(d, DeepSeekV41Config):
             raise TypeError("DeepSeekV41Model requires the shared DeepSeekV41Config descriptor")
-        if self._nextn:
+        if self._nextn and not (experimental and self._nextn in (3, 5)):
             raise NotImplementedError(
                 "DeepSeek-V4.1 text AR requires nextn=0; DSpark has a separate execution contract"
             )
@@ -72,7 +88,9 @@ class DeepSeekV41Model(BaseModel):
             raise NotImplementedError(
                 "DeepSeek-V4.1 SOL/Hybrid uses decomposed MoE; MegaMoE requires separate measurement"
             )
-        if model_config.attention_dp_size != 1 or model_config.pp_size != 1 or model_config.cp_size != 1:
+        dp = model_config.attention_dp_size
+        world = dp * model_config.tp_size
+        if (dp != 1 and not experimental) or model_config.pp_size != 1 or model_config.cp_size != 1:
             raise NotImplementedError(
                 "DeepSeek-V4.1 text baseline requires attention_dp_size=1, pp_size=1 and cp_size=1; "
                 "DP Engram collectives and PP cache ownership need separate contracts"
@@ -88,9 +106,15 @@ class DeepSeekV41Model(BaseModel):
         self.text_config = self.raw_config["text_config"]
         self.execution_profile = resolve_execution_profile(model_config.decoder_replay, backend_name).value
         self.kv_cache_layout = resolve_kv_cache_layout(backend_name)
+        if experimental and backend_name == "vllm":
+            # SM90 index proxy: use the existing FP8/BF16 storage and BF16
+            # index arithmetic together for both capacity and latency.
+            self.kv_cache_layout = DeepSeekV41KVCacheLayout.SGLANG_FP8_BF16
         # Validate physical dimensions before constructing any native operators.
         d.kv_entry_bytes(self.kv_cache_layout)
         self.engram_residency = "hbm_tp_sharded"
+        if dp > 1:
+            self.engram_residency = "hbm_world_sharded"
         h = self._hidden_size
         distribution = (
             "power_law_1.01"
@@ -133,6 +157,19 @@ class DeepSeekV41Model(BaseModel):
             phase = "context" if context else "generation"
             children = []
             if layer in d.engram_layer_ids:
+                if dp > 1:
+                    # Exchange int64 lookup keys (four half words per key).
+                    columns = (d.engram_max_ngram_size - 1) * d.engram_n_heads
+                    children.append(
+                        ops.NCCL(
+                            f"{phase}_engram_keys_proxy",
+                            1,
+                            "all_gather",
+                            4 * columns * dp,
+                            dp,
+                            common.CommQuantMode.half,
+                        )
+                    )
                 engram_index = d.engram_layer_ids.index(layer)
                 children.append(
                     _native(
@@ -143,16 +180,18 @@ class DeepSeekV41Model(BaseModel):
                         hash_columns=(d.engram_max_ngram_size - 1) * d.engram_n_heads,
                         hidden_size=h,
                         hc_mult=d.hc_mult,
-                        tp_size=tp,
+                        tp_size=world,
                     )
                 )
+                if dp > 1:
+                    children[-1] = _native("TokenScale", op=_spec(children[-1]), numerator=dp, denominator=1)
                 children.append(
                     ops.NCCL(
                         f"{phase}_engram_allreduce",
                         1,
                         "all_reduce",
-                        (d.engram_max_ngram_size - 1) * d.engram_n_heads * d.engram_head_dim,
-                        tp,
+                        (d.engram_max_ngram_size - 1) * d.engram_n_heads * d.engram_head_dim * dp,
+                        world,
                         common.CommQuantMode.half,
                     )
                 )
@@ -189,19 +228,29 @@ class DeepSeekV41Model(BaseModel):
                     quant_mode=model_config.gemm_quant_mode.name,
                 ),
             ]
-            # DP=CP=1 is required above and the attention output was already
-            # reduced. Omit this model's redundant pre-MLP dispatch; retain
-            # the legacy backend-specific semantics for all other models.
+            # Native MoE already expands local token count by DP once.
+            # H200 vLLM W4A16 tables lack joint expert/tensor shards.
+            # Project only the local compute shape, preserving the number of
+            # experts per rank, the weight volume and the full reduction group.
+            project = (
+                experimental
+                and backend_name == "vllm"
+                and mtp > 1
+                and ep > 1
+                and model_config.moe_quant_mode == common.MoEQuantMode.w4a16_mxfp4
+            )
+            if project and self._moe_inter_size % mtp:
+                raise ValueError("MoE intermediate width must divide evenly across tensor ranks")
             routed = [
                 ops.GEMM(f"{phase}_router_gemm", 1, self._num_experts, h, common.GEMMQuantMode.bfloat16),
                 ops.MoE(
-                    f"{phase}_moe",
+                    f"{phase}_moe_local_width_proxy" if project else f"{phase}_moe",
                     1,
                     h,
-                    self._moe_inter_size,
+                    self._moe_inter_size // mtp if project else self._moe_inter_size,
                     self._topk,
                     self._num_experts,
-                    mtp,
+                    1 if project else mtp,
                     ep,
                     model_config.moe_quant_mode,
                     distribution,
@@ -237,6 +286,21 @@ class DeepSeekV41Model(BaseModel):
             # graph/SBO dispatch (sglang@1aa0e962 deepseek_v2.py:885-960,
             # 1107-1126,1191-1222). Keep all backend/EP modes sequential until
             # their concurrent execution has a qualified runtime contract.
+            if experimental and (dp > 1 or ep > 1):
+                # Dense gather/reduce proxy, not DeepEP. Local shared experts
+                # cannot participate in a global reduction of distinct DP batches.
+                if dp > 1:
+                    if tp > 1:
+                        shared.append(
+                            ops.NCCL(f"{phase}_shared_reduce_proxy", 1, "all_reduce", h, tp, common.CommQuantMode.half)
+                        )
+                    routed[0] = _native("TokenScale", op=_spec(routed[0]), numerator=dp, denominator=1)
+                    shared.append(
+                        ops.NCCL(f"{phase}_moe_gather_proxy", 1, "all_gather", h * dp, dp, common.CommQuantMode.half)
+                    )
+                combine = ops.NCCL(
+                    f"{phase}_moe_reduce_proxy", 1, "all_reduce", h * dp, world, common.CommQuantMode.half
+                )
             children.extend(shared + routed)
             children.append(combine)
             return _native(
@@ -269,6 +333,84 @@ class DeepSeekV41Model(BaseModel):
             expert_elements = d.num_hidden_layers * 3 * h * self._moe_inter_size * self._num_experts / (mtp * ep)
             self._resident_weight_bytes += expert_elements / 32
 
+        if self._nextn:
+            self._add_dspark_proxy(distribution)
+
+        # Opt-in host placement: remove only the row-sharded table, keeping
+        # projections, normalization and all draft costs. The native lookup
+        # latency remains a proxy, not a host bandwidth measurement.
+        self.host_engram_bytes = 0
+        if experimental and os.environ.get("AISIM_V41_HOST_ENGRAM") == "1":
+            self.host_engram_bytes = int(d.engram_table_bytes(world))
+            self._resident_weight_bytes -= self.host_engram_bytes
+            self.engram_residency = "cpu_world_sharded"
+            if self._resident_weight_bytes <= 0:
+                raise ValueError("invalid Engram residency accounting")
+
+    def _add_dspark_proxy(self, distribution: str) -> None:
+        """Price n draft positions per n+1 target positions, including verification."""
+        model_config = self.config
+        tp, dp = model_config.tp_size, model_config.attention_dp_size
+        mtp, ep = model_config.resolve_moe_parallelism()
+        world = tp * dp
+        h = self._hidden_size
+        if self._moe_inter_size % mtp:
+            raise ValueError("DSpark expert width must divide evenly across tensor ranks")
+        # Engine prices n+1 target positions per round. Draft context is
+        # supplied by target taps. Approximate SWA by projection costs.
+        cfg = self.text_config
+        if (
+            cfg["num_nextn_predict_layers"],
+            cfg["dspark_block_size"],
+            cfg["dspark_n_routed_experts"],
+            cfg["dspark_num_experts_per_tok"],
+        ) != (3, 5, 128, 3):
+            raise ValueError("unqualified DSpark geometry")
+        n = self._nextn
+        rank = cfg["dspark_markov_rank"]
+        taps = len(cfg["dspark_target_layer_ids"])
+        bf = common.GEMMQuantMode.bfloat16
+
+        def draft(op, width=n, resident=True):
+            if resident:
+                self._resident_weight_bytes += op.get_weights()
+            self.generation_ops.append(_native("TokenScale", op=_spec(op), numerator=width, denominator=n + 1))
+
+        draft(ops.GEMM("generation_dspark_inject", 1, h, taps * h, bf), 1)
+        for layer in range(cfg["num_nextn_predict_layers"]):
+            tag = f"generation_dspark_{layer}_"
+            draft(ops.GEMM(tag + "qkv_proxy", 1, 3 * h // tp, h, bf))
+            draft(ops.GEMM(tag + "out_proxy", 1, h, h // tp, bf))
+            draft(ops.NCCL(tag + "attn_reduce", 1, "all_reduce", h, tp, common.CommQuantMode.half))
+            draft(ops.GEMM(tag + "router", 1, 128, h, bf))
+            if dp > 1:
+                draft(ops.NCCL(tag + "gather", 1, "all_gather", h * dp, dp, common.CommQuantMode.half))
+            # TokenScale prices rank-local positions. MoeOp::query applies
+            # attention_dp_size to the local count before the table lookup.
+            project_draft = ep > 1 and mtp > 1
+            draft(
+                ops.MoE(
+                    tag + "moe",
+                    1,
+                    h,
+                    self._moe_inter_size // mtp if project_draft else self._moe_inter_size,
+                    3,
+                    128,
+                    1 if project_draft else mtp,
+                    ep,
+                    model_config.moe_quant_mode,
+                    distribution,
+                    dp,
+                    moe_kernel_source=model_config.moe_kernel_source,
+                )
+            )
+            draft(ops.NCCL(tag + "combine", 1, "all_reduce", h * dp, world, common.CommQuantMode.half))
+            if "mxfp4" in model_config.moe_quant_mode.name:
+                self._resident_weight_bytes += 3 * h * self._moe_inter_size * 128 / (mtp * ep * 32)
+        draft(ops.GEMM("generation_dspark_logits", 1, self._vocab_size // tp, h, bf), resident=False)
+        draft(ops.GEMM("generation_dspark_markov", n, self._vocab_size, rank, bf), 1, False)
+        self._resident_weight_bytes += 4 * self._vocab_size * rank
+
     def get_additional_activation_bytes(self, num_tokens: int) -> float:
         d = self.extra_params
         # Two expanded residual buffers plus the largest Engram lookup,
@@ -278,6 +420,9 @@ class DeepSeekV41Model(BaseModel):
         engram = 2 * (hash_columns * d.engram_head_dim + (d.hc_mult + 1) * d.hidden_size)
         statistics = 2 * (d.hc_mult + 2) * d.hc_mult * 4
         hashes = hash_columns * len(d.engram_layer_ids) * 8
+        if self.config.attention_dp_size > 1:
+            # Reusable gather and reduction buffers for a balanced DP step.
+            engram += (self.config.attention_dp_size - 1) * (engram + hashes + 4 * d.hidden_size)
         return float(num_tokens * (residual + engram + statistics + hashes))
 
     def get_resident_weights_bytes(self) -> float:
